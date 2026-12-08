@@ -74,6 +74,10 @@ That fallback swallows everything, so no event-level trick on the macOS side get
 
 The Windows session uses the German layout (DEU), so key positions match the Mac side for unmodified and shifted keys — but not for the AltGr characters (`[` is `AltGr+8` on Windows, `Option+5` on the Mac).
 
+## Auto-stop when the target window goes away
+
+Keystrokes go to whatever has focus, not to a window. When the target closes mid-paste, the rest of the text lands in whatever comes to the front next (wrong input, deletions, shortcuts). `TargetWatchdog` in `MenuBarController.swift` pins the frontmost app and its AX focused window at the moment typing starts (after the start delay) and checks every 100 ms. It cancels the run when the app loses focus, the window is destroyed (`invalidUIElement`), or another window of the app takes focus. Transient AX errors (busy app) are ignored. Limitation: closing one *tab* of a browser window that stays open is not detected, because the window itself survives.
+
 ## Key files
 
 - `KeyboardSimulator.swift` — character mapping and keystroke posting

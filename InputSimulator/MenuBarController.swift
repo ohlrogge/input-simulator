@@ -122,6 +122,86 @@ private func currentTarget() -> TargetSystem {
     return TargetSystem(rawValue: UserDefaults.standard.integer(forKey: kTargetKey)) ?? .macOS
 }
 
+// Auto-stop: keystrokes are posted to whatever has focus, not to a specific window. When the
+// target window closes mid-paste (RDP session dropped, browser window closed, Windows App
+// quit), the rest of the text pours into whatever comes to the front next — wrong input,
+// deletions, triggered shortcuts. The watchdog pins the app and the window that had focus
+// when typing started and cancels the run as soon as either is gone or loses focus.
+//
+// Window identity comes from the Accessibility API (the app already has that permission),
+// not from CGWindowList: AX ignores autocomplete popups and tooltips, and sheets do not
+// change the focused window, so ordinary use does not trip it.
+private final class TargetWatchdog {
+    private let pid: pid_t
+    private let appName: String
+    private let appElement: AXUIElement
+    private let window: AXUIElement?
+    private var timer: Timer?
+
+    // Must be called on the main thread, at the moment typing starts.
+    init?() {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        pid = app.processIdentifier
+        appName = app.localizedName ?? "pid \(pid)"
+        appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.05)
+
+        var value: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &value) == .success,
+           let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+            window = (value as! AXUIElement)
+        } else {
+            window = nil
+        }
+        flog("Watchdog armed: app=\(appName), window=\(window == nil ? "unknown (app-only check)" : "pinned")")
+    }
+
+    func start(onLost: @escaping (String) -> Void) {
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
+            guard let self, let reason = self.lostReason() else { return }
+            timer.invalidate()
+            onLost(reason)
+        }
+        // .common keeps it firing while the status-bar menu is open.
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    // nil while the target is still in front; otherwise why typing has to stop.
+    private func lostReason() -> String? {
+        guard let front = NSWorkspace.shared.frontmostApplication else {
+            return "no frontmost application"
+        }
+        guard front.processIdentifier == pid else {
+            return "\(appName) lost focus to \(front.localizedName ?? "another app")"
+        }
+        guard let window else { return nil }
+
+        // A destroyed window answers every query with invalidUIElement.
+        var role: CFTypeRef?
+        if AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &role) == .invalidUIElement {
+            return "target window of \(appName) was closed"
+        }
+
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &value) {
+        case .success:
+            guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            return CFEqual(value, window) ? nil : "another window of \(appName) took focus"
+        case .noValue:
+            return "\(appName) has no focused window any more"
+        default:
+            // App busy (cannotComplete / timeout) — a transient AX hiccup, not a closed window.
+            return nil
+        }
+    }
+}
+
 class MenuBarController: NSObject {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var hotkeyManager: HotkeyManager?
@@ -133,6 +213,7 @@ class MenuBarController: NSObject {
 
     private var currentToken: CancellationToken?
     private var escMonitor: Any?
+    private var watchdog: TargetWatchdog?
 
     override init() {
         super.init()
@@ -265,17 +346,40 @@ class MenuBarController: NSObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             flog("Start delay: sleeping \(startDelay)ms")
             Thread.sleep(forTimeInterval: Double(startDelay) / 1000.0)
+            // Pin the target only now: the start delay is when the user clicks into it.
+            DispatchQueue.main.sync { self?.armWatchdog(token: token) }
             flog("Start delay done, handing off to KeyboardSimulator")
             KeyboardSimulator.type(text, delayMs: delay, token: token,
                                    target: currentTarget(), chunkSize: currentChunkSize())
             DispatchQueue.main.async {
-                self?.finishTyping()
+                self?.finishTyping(token)
             }
         }
     }
 
-    private func finishTyping() {
+    private func armWatchdog(token: CancellationToken) {
+        guard currentToken === token, !token.isCancelled else { return }
+        guard let dog = TargetWatchdog() else {
+            flog("Watchdog: no frontmost application at start — typing without auto-stop")
+            return
+        }
+        watchdog = dog
+        dog.start { reason in
+            guard !token.isCancelled else { return }
+            flog("Auto-stop: \(reason) — cancelling typing")
+            token.cancel()
+            NSSound.beep()
+        }
+    }
+
+    // Only the session that owns `token` may reset state: ESC ends a session right away while
+    // its typing thread is still winding down, and that thread's own call must not clobber a
+    // new session started in between.
+    private func finishTyping(_ token: CancellationToken) {
+        guard currentToken === token else { return }
         flog("Typing session ended, resetting state")
+        watchdog?.stop()
+        watchdog = nil
         unregisterEscape()
         currentToken = nil
         statusItem.button?.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: "Input Simulator")
@@ -287,8 +391,9 @@ class MenuBarController: NSObject {
         escMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == UInt16(kVK_Escape) {
                 flog("ESC detected — cancelling typing")
-                self?.currentToken?.cancel()
-                DispatchQueue.main.async { self?.finishTyping() }
+                guard let token = self?.currentToken else { return }
+                token.cancel()
+                DispatchQueue.main.async { self?.finishTyping(token) }
             }
         }
     }
